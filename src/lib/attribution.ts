@@ -1,39 +1,39 @@
 /**
- * Attribution capture — UTM + Meta click/browser id pass-through.
- *
- * On first load with UTM params in the URL, mints a visit_id (uuid), fires
- * a non-blocking insert into Supabase's `visits` table (anon, insert-only —
- * see the "anon can insert visits" RLS policy), and stores the visit_id in
- * localStorage so it survives a refresh or a later visit within the same
- * funnel session without a fresh set of UTMs. checkout.tsx reads the stored
- * visit_id back and passes it to Stripe as client_reference_id, so the
- * webhook (calum-wq/sos-site netlify/functions/stripe-webhook.js) can look
- * up this row and copy utm_source/utm_medium/utm_campaign/utm_term/
- * utm_content/fbclid/fbp/fbc/site_source_name/placement onto the payments row.
- *
- * site_source_name/placement are Meta Ads Manager's own dynamic URL
- * parameters (not UTMs) — {{site_source_name}} resolves to the platform
- * (fb/ig/msg/an) and {{placement}} to the specific placement (e.g.
- * Facebook_Mobile_Feed). They only show up when added to the ad's
- * destination URL tracking template in Ads Manager, which is always done
- * alongside the UTMs above — so they ride along on the same hasUtm-gated
- * visit insert below rather than independently triggering one.
- *
- * Must never block page render or video playback: every storage/network
- * call here is wrapped in try/catch, the Supabase insert is fire-and-forget
- * (never awaited by the caller), and nothing here throws out of this module.
- *
- * Consent: captureAttribution() sends data to Supabase (a third party, from
- * the browser's perspective) and is "marketing" under the cookie banner —
- * see src/lib/consent.ts and __root.tsx. It must only be called once the
- * visitor has accepted. stashAttributionParams(), by contrast, only reads
- * the current URL and writes to sessionStorage (same-origin, no network),
- * so it's safe to call unconditionally on every page load *before* consent
- * — this is what stops attribution breaking for anyone who lands on an ad
- * URL, browses to another route, and only then accepts the banner: by the
- * time they accept, window.location.search no longer has the ad's params,
- * so captureAttribution() falls back to whatever was stashed here.
- */
+* Attribution capture — UTM + Meta click/browser id pass-through.
+*
+* On first load with UTM params in the URL, mints a visit_id (uuid), fires
+* a non-blocking insert into Supabase's `visits` table (anon, insert-only —
+* see the "anon can insert visits" RLS policy), and stores the visit_id in
+* localStorage so it survives a refresh or a later visit within the same
+* funnel session without a fresh set of UTMs. checkout.tsx reads the stored
+* visit_id back and passes it to Stripe as client_reference_id, so the
+* webhook (calum-wq/sos-site netlify/functions/stripe-webhook.js) can look
+* up this row and copy utm_source/utm_medium/utm_campaign/utm_term/
+* utm_content/fbclid/fbp/fbc/site_source_name/placement onto the payments row.
+*
+* site_source_name/placement are Meta Ads Manager's own dynamic URL
+* parameters (not UTMs) — {{site_source_name}} resolves to the platform
+* (fb/ig/msg/an) and {{placement}} to the specific placement (e.g.
+* Facebook_Mobile_Feed). They only show up when added to the ad's
+* destination URL tracking template in Ads Manager, which is always done
+* alongside the UTMs above — so they ride along on the same hasUtm-gated
+* visit insert below rather than independently triggering one.
+*
+* Must never block page render or video playback: every storage/network
+* call here is wrapped in try/catch, the Supabase insert is fire-and-forget
+* (never awaited by the caller), and nothing here throws out of this module.
+*
+* Consent: captureAttribution() sends data to Supabase (a third party, from
+* the browser's perspective) and is "marketing" under the cookie banner —
+* see src/lib/consent.ts and __root.tsx. It must only be called once the
+* visitor has accepted. stashAttributionParams(), by contrast, only reads
+* the current URL and writes to sessionStorage (same-origin, no network),
+* so it's safe to call unconditionally on every page load *before* consent
+* — this is what stops attribution breaking for anyone who lands on an ad
+* URL, browses to another route, and only then accepts the banner: by the
+* time they accept, window.location.search no longer has the ad's params,
+* so captureAttribution() falls back to whatever was stashed here.
+*/
 
 const PENDING_KEY = "sos_pending_attribution";
 
@@ -195,7 +195,6 @@ export function captureAttribution(): void {
     if (!hasUtm && !pending) return;
 
     const visitId = newVisitId();
-    storeVisitId(visitId);
 
     const supabaseUrl = import.meta.env.VITE_SUPABASE_URL as string | undefined;
     const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY as
@@ -243,6 +242,23 @@ export function captureAttribution(): void {
 
     // Fire-and-forget on purpose — a slow or failed Supabase insert must
     // never delay first paint or video playback on the page that called us.
+    //
+    // storeVisitId() now runs ONLY once this insert is confirmed to have
+    // succeeded (res.ok), not unconditionally before it was attempted. A
+    // blocked/failed insert (ad blocker, Safari ITP, a network blip) used
+    // to leave this browser carrying a visit_id that would never match a
+    // `visits` row — checkout.tsx would still read and send it to Stripe
+    // as client_reference_id, and the webhook used to trust ANY unmatched
+    // id as a real Supabase user id, corrupting that purchase's payments/
+    // entitlements upsert (seen for pollockdrew0@gmail.com, Nov 30 2026;
+    // the webhook itself was fixed separately, in calum-wq/sos-site
+    // netlify/functions/stripe-webhook.js, to verify client_reference_id
+    // against `profiles` before trusting it — this closes the same gap
+    // from the other side, so an unmatchable id is never cached in the
+    // first place). Still not awaited by the caller — a visitor who clicks
+    // "buy" before this resolves, or whose insert never succeeds, simply
+    // checks out with no client_reference_id, same safe path as a
+    // brand-new funnel buyer.
     fetch(`${supabaseUrl}/rest/v1/visits`, {
       method: "POST",
       headers: {
@@ -253,9 +269,19 @@ export function captureAttribution(): void {
       },
       body: JSON.stringify(row),
       keepalive: true,
-    }).catch((err) => {
-      console.warn("[attribution] visit insert failed (non-fatal):", err);
-    });
+    })
+      .then((res) => {
+        if (res.ok) {
+          storeVisitId(visitId);
+        } else {
+          console.warn(
+            `[attribution] visit insert failed (non-fatal): HTTP ${res.status}`,
+          );
+        }
+      })
+      .catch((err) => {
+        console.warn("[attribution] visit insert failed (non-fatal):", err);
+      });
   } catch (err) {
     // Must never break page render.
     console.warn("[attribution] captureAttribution failed (non-fatal):", err);
